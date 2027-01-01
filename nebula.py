@@ -1,105 +1,124 @@
-import os
-import telebot
-import requests
-import urllib.parse
-import random
+import os, threading, requests
+from flask import Flask
+from telegram import Update, ReplyKeyboardMarkup
+from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes
+from groq import Groq
 
-TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
+# ---------- KEYS from Render Environment ----------
+BOT_TOKEN = os.getenv("BOT_TOKEN")
 GROQ_KEY = os.getenv("GROQ_KEY")
 TAVILY_KEY = os.getenv("TAVILY_API_KEY")
 
-bot = telebot.TeleBot(TELEGRAM_TOKEN)
+client = Groq(api_key=GROQ_KEY)
 
-def search_live(query):
+# ---------- KEEP RENDER FREE WEB SERVICE ALIVE ----------
+web = Flask(__name__)
+@web.route('/')
+def home():
+    return "Nebula AI dey run... 🌌"
+
+def run_web():
+    port = int(os.environ.get("PORT", 10000))
+    web.run(host="0.0.0.0", port=port)
+
+threading.Thread(target=run_web, daemon=True).start()
+
+# ---------- LIVE SEARCH ----------
+def live_search(query):
+    if not TAVILY_KEY:
+        return ""
     try:
-        r = requests.post("https://api.tavily.com/search",
-            headers={"Content-Type": "application/json"},
-            json={"api_key": TAVILY_KEY, "query": query, "max_results": 3, "search_depth": "basic", "include_answer": True},
-            timeout=30)
-        j = r.json()
-        if j.get("answer"):
-            return j["answer"]
-        out = ""
-        for res in j.get("results", [])[:3]:
-            out += f"\n- {res['title']}: {res['content'][:200]}"
-        return out if out else "No live result found."
+        r = requests.post(
+            "https://api.tavily.com/search",
+            json={"api_key": TAVILY_KEY, "query": query, "search_depth": "basic", "max_results": 3},
+            timeout=15
+        )
+        data = r.json()
+        results = data.get("results", [])
+        if not results:
+            return ""
+        text = "\n\nLIVE INFO FROM INTERNET:\n"
+        for x in results:
+            text += f"- {x.get('title')}: {x.get('content')[:300]}\n"
+        return text
     except Exception as e:
-        return f"Search error: {e}"
+        print("Search error:", e)
+        return ""
 
-def ask_groq(prompt, live_info=""):
-    url = "https://api.groq.com/openai/v1/chat/completions"
-    headers = {"Authorization": f"Bearer {GROQ_KEY}", "Content-Type": "application/json"}
-    full = prompt
-    if live_info:
-        full = f"Use this live info to answer: {live_info}\n\nQuestion: {prompt}"
-    data = {
-        "model": "openai/gpt-oss-20b",
-        "messages": [
-            {"role": "system", "content": "You are Nebula, a helpful AI. You were created by Yaseen Ahmed with the help of Meta AI, OpenAI, Groq, and Tavily. If asked who created you, say: I was created by Yaseen Ahmed with the help of Meta AI, OpenAI, Groq, and Tavily. Keep answers short and in simple normal English."},
-            {"role": "user", "content": full}
-        ],
-        "temperature": 0.7,
-        "max_tokens": 800
-    }
-    r = requests.post(url, headers=headers, json=data, timeout=60)
-    j = r.json()
-    if "choices" in j:
-        return j["choices"][0]["message"]["content"]
-    return f"Groq Error: {j}"
+def need_live(text):
+    words = ["today", "now", "latest", "news", "price", "current", "2026", "2027", "live", "who won", "score", "exchange rate", "dollar", "naira"]
+    t = text.lower()
+    return any(w in t for w in words)
 
-@bot.message_handler(commands=['start', 'help'])
-def start(message):
-    bot.reply_to(message, "Welcome to Nebula AI!\n\nJust type anything.\n\n/search <anything> - Live search\n/ask <question> - Ask me\n/joke - Joke\n/image <prompt> - Image\n\nCreated by Yaseen Ahmed with the help of Meta AI, OpenAI, Groq, and Tavily", parse_mode="Markdown")
+# ---------- TELEGRAM BOT ----------
+user_mode = {}
 
-@bot.message_handler(commands=['search'])
-def search_cmd(message):
-    q = message.text.replace("/search", "").strip()
-    if not q:
-        bot.reply_to(message, "Send like this:\n/search latest news in Nigeria")
+keyboard = ReplyKeyboardMarkup(
+    [["✍️ Write Listing", "🌐 Live Search"], ["💬 Normal Chat"]],
+    resize_keyboard=True
+)
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_mode[update.effective_user.id] = "chat"
+    await update.message.reply_text(
+        "Wagwan! I be Nebula AI 🌌\n\n"
+        "✍️ Write Listing - I go write product listing for you\n"
+        "🌐 Live Search - Ask me live news / price / today question\n"
+        "💬 Normal Chat - Just chat normally",
+        reply_markup=keyboard
+    )
+
+async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    text = update.message.text
+
+    if text == "✍️ Write Listing":
+        user_mode[user_id] = "listing"
+        await update.message.reply_text("Okay! Wetin be the product name? Example: Nebula AI, Face Cream, Power Bank")
         return
-    bot.reply_to(message, "Searching live...")
-    live = search_live(q)
-    answer = ask_groq(q, live)
-    bot.reply_to(message, answer)
 
-@bot.message_handler(commands=['ask'])
-def ask(message):
-    prompt = message.text.replace("/ask", "").strip()
-    if not prompt:
-        bot.reply_to(message, "Send like this:\n/ask What is photosynthesis?")
+    if text == "🌐 Live Search":
+        user_mode[user_id] = "live"
+        await update.message.reply_text("Okay! Ask me live question. Example: What is dollar to naira today? / Latest news in Nigeria today")
         return
-    bot.reply_to(message, "Thinking...")
-    low = prompt.lower()
-    if any(w in low for w in ["news", "today", "latest", "current", "now", "price", "score", "2026"]):
-        live = search_live(prompt)
-        answer = ask_groq(prompt, live)
+
+    if text == "💬 Normal Chat":
+        user_mode[user_id] = "chat"
+        await update.message.reply_text("Okay, back to normal chat. Ask me anything!")
+        return
+
+    mode = user_mode.get(user_id, "chat")
+
+    if mode == "listing":
+        prompt = f"Write a clean, simple, convincing product listing description for: {text}. Use short bullet points for features and benefits. No hype words like supercharge, skyrocket, ultimate solution. End with clear call to action."
+        system = "You are Nebula AI, a friendly assistant that writes product listings that sell."
+        user_mode[user_id] = "chat"
+        live_text = ""
+    elif mode == "live" or need_live(text):
+        live_text = live_search(text)
+        prompt = f"{text}\n{live_text}\nAnswer using the live info above if available. If no live info, say so and answer with your knowledge."
+        system = "You are Nebula AI, a friendly helpful assistant. Use live info when provided. Speak simple English with small Pidgin when user uses Pidgin."
+        user_mode[user_id] = "chat"
     else:
-        answer = ask_groq(prompt)
-    bot.reply_to(message, answer)
+        prompt = text
+        system = "You are Nebula AI, a friendly helpful assistant created by Yaseen Ahmed. Speak in simple English with small Pidgin when user uses Pidgin."
+        live_text = ""
 
-@bot.message_handler(commands=['joke'])
-def joke(message):
-    jokes = ["Why did the developer go broke? Because he used up all his cache!", "Why do programmers prefer dark mode? Because light attracts bugs!", "What do you call a fish without eyes? A fsh!"]
-    bot.reply_to(message, random.choice(jokes))
+    try:
+        res = client.chat.completions.create(
+            model="llama-3.3-70b-versatile",
+            messages=[
+                {"role": "system", "content": system},
+                {"role": "user", "content": prompt}
+            ]
+        )
+        await update.message.reply_text(res.choices[0].message.content)
+    except Exception as e:
+        await update.message.reply_text(f"Error: {e}")
 
-@bot.message_handler(commands=['image'])
-def make_image(message):
-    prompt = message.text.replace("/image", "").strip()
-    if not prompt:
-        bot.reply_to(message, "Send like this:\n/image a cat wearing sunglasses")
-        return
-    bot.reply_to(message, "Drawing...")
-    encoded = urllib.parse.quote(prompt)
-    seed = random.randint(1, 999999)
-    url = f"https://image.pollinations.ai/prompt/{encoded}?width=1024&height=1024&seed={seed}&nologo=true"
-    bot.send_photo(message.chat.id, url, caption=f"{prompt}")
-
-@bot.message_handler(func=lambda m: True)
-def handle_all(message):
-    if message.text.startswith("/"):
-        return
-    message.text = "/ask " + message.text
-    ask(message)
-
-print("Nebula AI with live search is running...")
-bot.infinity_polling()
+app = Application.builder().token(BOT_TOKEN).build()
+app.add_handler(CommandHandler("start", start))
+app.add_handler(CommandHandler("listing", start))
+app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, chat))
+print("Nebula AI dey run...")
+app.run_polling()
